@@ -2,18 +2,22 @@ package richa.prototype.controller;
 
 
 import jakarta.annotation.PostConstruct;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.BeanPropertyRowMapper;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 import richa.prototype.model.Book;
 import richa.prototype.model.Student;
 import richa.prototype.model.StudentBook;
 
+import java.sql.Date;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
-import java.util.Collections;
-import java.util.List;
+import java.time.LocalDate;
+import java.util.*;
+
 import org.springframework.web.bind.annotation.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -116,15 +120,36 @@ public class RecordController {
     // Create a new student-book record (check-in/out)
     @PostMapping("/books")
     public Book createBook(@RequestBody Book book) {
-        String sql = "INSERT INTO book (id, name,  bookArrivalDate) VALUES (?, ?, ?)";
-        jdbcTemplate.update(
-                sql,
-                book.getId(),
-                book.getName(),
-                book.getBookArrivalDate()
-        );
-        return book;
+        String sql = "INSERT INTO BOOK (name, book_arrival_date) VALUES (?, ?)";
 
+        KeyHolder keyHolder = new GeneratedKeyHolder();
+
+        jdbcTemplate.update(connection -> {
+            PreparedStatement ps = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS);
+            ps.setString(1, book.getName());
+
+            // Check if the bookArrivalDate is provided in the request
+            LocalDate arrivalDate = book.getBookArrivalDate();
+
+            if (arrivalDate == null) {
+                // If not provided, use the current system date
+                arrivalDate = LocalDate.now();
+                // Optionally, update the book object with the date we are using
+                book.setBookArrivalDate(arrivalDate);
+            }
+
+            // Convert LocalDate to java.sql.Date for PreparedStatement compatibility
+            ps.setDate(2, Date.valueOf(arrivalDate));
+
+            return ps;
+        }, keyHolder);
+
+        // Retrieve the generated ID and set it back into the book object
+        if (keyHolder.getKey() != null) {
+            book.setId(keyHolder.getKey().longValue());
+        }
+
+        return book;
     }
 
 
@@ -147,21 +172,116 @@ public class RecordController {
     }
 
 // In src/main/java/richa/prototype/controller/RecordController.java
+@PostMapping("/student-checkin/{studentId}/{bookId}")
+public StudentBook checkInBook(
+        @PathVariable Long studentId,
+        @PathVariable Long bookId,
+        @RequestBody(required = false) StudentBook studentBookRequest) {
 
-    @PutMapping("/student-book/{studentId}/{bookId}")
-    public StudentBook updateStudentBook(
-            @PathVariable Long studentId,
-            @PathVariable Long bookId,
-            @RequestBody StudentBook studentBook) {
-        // Implementation: update the student-book entry for given studentId and bookId
-        return null;
+    // --- 1. Validation Check: Ensure no open loan exists ---
+    String validationSql = "SELECT COUNT(*) FROM STUDENT_BOOK WHERE book_id = ? AND checkout_date IS  NULL";
+
+    Integer openLoansCount = jdbcTemplate.queryForObject(validationSql, Integer.class, bookId);
+
+    if (openLoansCount != null && openLoansCount > 0) {
+        // If an active loan exists, reject the request and return an HTTP 409 Conflict status
+        throw new ResponseStatusException(
+                HttpStatus.CONFLICT,
+                "This book is already checked in by the student and has not been returned yet."
+        );
     }
 
+    // --- 2. Proceed with Insertion if validation passes ---
+    LocalDate checkinDate = LocalDate.now();
+
+    if (studentBookRequest != null && studentBookRequest.getCheckinDate() != null) {
+        checkinDate = studentBookRequest.getCheckinDate();
+    }
+
+    String insertSql = "INSERT INTO STUDENT_BOOK (student_id, book_id, checkin_date, checkout_date) VALUES (?, ?, ?, NULL)";
+
+    jdbcTemplate.update(
+            insertSql,
+            studentId,
+            bookId,
+            Date.valueOf(checkinDate)
+    );
+
+    // Prepare the response object
+    StudentBook response = new StudentBook();
+    response.setStudentId(studentId);
+    response.setBookId(bookId);
+    response.setCheckinDate(checkinDate);
+
+    return response;
+}
+
+
+    @PutMapping("/student-checkout/{studentId}/{bookId}")
+    public StudentBook checkOutBook(
+            @PathVariable Long studentId,
+            @PathVariable Long bookId,
+            @RequestBody(required = false) StudentBook studentBookRequest) {
+
+        LocalDate checkoutDate = LocalDate.now();
+
+        // Use the date from the request body if provided
+        if (studentBookRequest != null && studentBookRequest.getCheckoutDate() != null) {
+            checkoutDate = studentBookRequest.getCheckoutDate();
+        }
+
+        // Convert LocalDate to java.sql.Date
+        Date checkoutSqlDate = Date.valueOf(checkoutDate);
+
+        // SQL: Update the *active* borrowing record.
+        // The WHERE clause guarantees the record:
+        // 1. Matches the student and book IDs.
+        // 2. Has a non-null checkin_date (guaranteed by DB schema definition).
+        // 3. Does not yet have a checkout_date (IS NULL).
+        String sql = "UPDATE STUDENT_BOOK SET checkout_date = ? " +
+                "WHERE student_id = ? AND book_id = ? AND checkout_date IS NULL";
+
+        int rowsAffected = jdbcTemplate.update(
+                sql,
+                checkoutSqlDate,
+                studentId,
+                bookId
+        );
+
+        if (rowsAffected == 0) {
+            System.out.println("Warning: Could not check out book. Either the book wasn't checked in, or it's already checked out.");
+            // In a real application, you'd likely throw an HTTP 404 Not Found or 409 Conflict error here.
+        }
+
+        // Prepare the response object
+        StudentBook response = new StudentBook();
+        response.setStudentId(studentId);
+        response.setBookId(bookId);
+        response.setCheckoutDate(checkoutDate);
+
+        return response;
+    }
     // Search for books (optionally by name)
     @GetMapping("/books")
     public List<Book> searchBooks(@RequestParam(required = false) String name) {
-        // Implementation: search books by name or return all
-        return Collections.emptyList();
+
+        StringBuilder sql = new StringBuilder("SELECT id, name, book_arrival_date AS bookArrivalDate FROM BOOK");
+        List<Object> params = new ArrayList<>();
+
+        if (name != null && !name.isEmpty()) {
+            sql.append(" WHERE name LIKE ?");
+            // Use %name% for partial matching
+            params.add("%" + name + "%");
+        }
+
+        // Use the query method with the BeanPropertyRowMapper
+        // Note: We use 'bookArrivalDate' as the alias in the SELECT clause
+        // to match the field name in the Book Java class for automatic mapping.
+        return jdbcTemplate.query(
+                sql.toString(),
+                params.toArray(),
+                new BeanPropertyRowMapper<>(Book.class)
+        );
     }
 
     // Search for students (optionally by name or section)
@@ -202,8 +322,29 @@ public class RecordController {
     public List<StudentBook> searchStudentBooks(
             @RequestParam(required = false) Long studentId,
             @RequestParam(required = false) Long bookId) {
-        // Implementation: search student-book records by studentId/bookId or return all
-        return Collections.emptyList();
+
+        StringBuilder sql = new StringBuilder("SELECT student_id AS studentId, book_id AS bookId, checkin_date AS checkinDate, checkout_date AS checkoutDate FROM STUDENT_BOOK WHERE 1=1");
+        List<Object> params = new ArrayList<>();
+
+        if (studentId != null) {
+            sql.append(" AND student_id = ?");
+            params.add(studentId);
+        }
+
+        if (bookId != null) {
+            sql.append(" AND book_id = ?");
+            params.add(bookId);
+        }
+
+        sql.append(" ORDER BY checkin_date DESC"); // Order results by most recent check-in first
+
+        // Use the query method with the BeanPropertyRowMapper
+        // We use aliases in the SELECT clause to match the camelCase field names in the StudentBook Java class.
+        return jdbcTemplate.query(
+                sql.toString(),
+                params.toArray(),
+                new BeanPropertyRowMapper<>(StudentBook.class)
+        );
     }
 
 
