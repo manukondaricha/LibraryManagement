@@ -70,8 +70,8 @@ public class RecordController {
                 "checkin_date DATE NOT NULL," +
                 "checkout_date DATE," + // Checkout date might be null initially
                 "PRIMARY KEY (student_id, book_id, checkin_date)," + // Composite primary key
-                "FOREIGN KEY (student_id) REFERENCES STUDENT(id)," +
-                "FOREIGN KEY (book_id) REFERENCES BOOK(id)" +
+                "FOREIGN KEY (student_id) REFERENCES STUDENT(id) ON DELETE CASCADE," +
+                "FOREIGN KEY (book_id) REFERENCES BOOK(id) ON DELETE CASCADE" +
                 ")";
 
         try {
@@ -154,15 +154,46 @@ public class RecordController {
 
 
     // Delete a student by ID
-    @DeleteMapping("/student/{studentId}")
+    @DeleteMapping("/students/{studentId}")
     public void deleteStudent(@PathVariable Long studentId) {
-        // Implementation: delete student from student table
+
+        // Note: Due to foreign key constraints in STUDENT_BOOK table,
+        // you might need to handle those records first (e.g., delete them,
+        // or configure 'ON DELETE CASCADE' in your table definition).
+        // The current implementation assumes you handle foreign key issues.
+
+        String sql = "DELETE FROM STUDENT WHERE id = ?";
+
+        int rowsAffected = jdbcTemplate.update(sql, studentId);
+
+        if (rowsAffected == 0) {
+            // If no rows were deleted, the student ID probably doesn't exist
+            throw new ResponseStatusException(
+                    HttpStatus.NOT_FOUND,
+                    "Student with ID " + studentId + " not found."
+            );
+        }
     }
 
-    // Delete a book by ID
-    @DeleteMapping("/book/{bookId}")
+    @DeleteMapping("/books/{bookId}")
     public void deleteBook(@PathVariable Long bookId) {
-        // Implementation: delete book from book table
+
+        // Similar to the student deletion, you must handle foreign key constraints.
+        // The BOOK table is referenced by the STUDENT_BOOK table.
+
+        String sql = "DELETE FROM BOOK WHERE id = ?";
+
+        int rowsAffected = jdbcTemplate.update(sql, bookId);
+
+        if (rowsAffected == 0) {
+            // If no rows were deleted, the book ID probably doesn't exist
+            throw new ResponseStatusException(
+                    HttpStatus.NOT_FOUND,
+                    "Book with ID " + bookId + " not found."
+            );
+        }
+
+        // Returns a 200 OK status on success
     }
 
     // Delete a student-book record by studentId and bookId
